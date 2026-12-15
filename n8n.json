@@ -1,0 +1,483 @@
+{
+  "name": "Email Intelligence System v6",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "filters": {
+          "labelIds": [
+            "INBOX"
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        32,
+        416
+      ],
+      "id": "a2230cce-0820-423e-abfc-0ef213297e12",
+      "name": "Gmail Trigger",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "IYZV8gKSvuUiHw7e",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "b335d634-0761-4551-98d3-6bf1e9b4bc2d",
+              "name": "Subject",
+              "value": "={{ $json.Subject }}",
+              "type": "string"
+            },
+            {
+              "id": "a308f1fb-a19c-4b97-8124-80473933db4d",
+              "name": "From",
+              "value": "={{ $json.From }}",
+              "type": "string"
+            },
+            {
+              "id": "21183ca3-e1a6-47c2-961e-789bbec76838",
+              "name": "Body",
+              "value": "={{ (($json.text || $json.snippet || '').replace(/\\r/g, '').split(/\\nOn .{5,200} wrote:/)[0].replace(/^>.*$/gm, '').replace(/\\n{3,}/g, '\\n\\n').trim()).slice(0, 12000) }}",
+              "type": "string"
+            },
+            {
+              "id": "e816af10-6fee-479a-97f6-10202101b8d2",
+              "name": "Date",
+              "value": "={{ new Date(Number($json.internalDate)).toISOString() }}",
+              "type": "string"
+            },
+            {
+              "id": "e3d12b06-8a9d-4068-bd39-45b5fef384ef",
+              "name": "MessageId",
+              "value": "={{ $json.id }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        256,
+        416
+      ],
+      "id": "790da2a0-3f0a-4896-b9ec-0633abd4b8f8",
+      "name": "Edit Fields"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'openai/gpt-oss-120b', temperature: 0, max_tokens: 1500, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: 'You are an email assistant. The reader will NOT open the original email, so your output must contain everything important. Today is ' + $now.toISODate() + '. Reply with JSON only, exactly in this shape: {\"tldr\": \"one sentence\", \"key_points\": [\"point 1\", \"point 2\"], \"category\": \"Assignment | Action Required | Information\", \"priority\": \"High | Medium | Low\", \"priority_reason\": \"max 12 words\", \"deadline\": \"YYYY-MM-DD or null\", \"action_item\": \"what the reader must do, or None\"}. key_points rules: cover EVERY distinct point, request, question, date, time, amount, name, link, condition and requirement in the email. Do not merge separate points and do not drop minor ones. One short line per point. A short email needs 1 to 3 points; a long email can need 10 or more. Never invent facts. Category: Assignment = a task or submission with a due date. Action Required = the reader must reply or do something that is not a submission. Information = everything else (newsletters, notifications, receipts, FYI). Priority: High = urgent wording or a deadline within 3 days; Medium = action needed later; Low = no action needed. Deadline: if several dates appear, use the earliest one the reader must act on. Convert relative dates like tomorrow or next Friday into YYYY-MM-DD using the date above; use null if there is no deadline.' }, { role: 'user', content: 'From: ' + $json.From + '\\nSubject: ' + $json.Subject + '\\n\\n' + $json.Body } ] }) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        480,
+        416
+      ],
+      "id": "6ee8c0c9-c311-420a-be3f-fb8e01624df8",
+      "name": "Groq - Analyze Email",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "dALiKyR65MKSThQ6",
+          "name": "Header Auth account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const src = $('Edit Fields').item.json;\nconst raw = $json.choices?.[0]?.message?.content;\nlet r = null;\ntry { r = JSON.parse(raw); } catch (e) {}\nconst parsed = r && typeof r === 'object';\nr = parsed ? r : {};\nconst cats = ['Assignment', 'Action Required', 'Information'];\nconst pris = ['High', 'Medium', 'Low'];\nconst clean = s => '- ' + String(s).replace(/^[-\\u2022\\s]+/, '');\nconst points = Array.isArray(r.key_points) ? r.key_points.filter(Boolean).map(clean) : [];\nconst tldr = typeof r.tldr === 'string' ? r.tldr.trim() : '';\nconst summary = (tldr || points.length)\n  ? [tldr ? 'TL;DR: ' + tldr : '', ...points].filter(Boolean).join('\\n')\n  : 'Could not summarize - open the email';\nconst subject = src.Subject || '(no subject)';\nconst from = src.From || '';\nconst category = cats.includes(r.category) ? r.category : 'Information';\nconst priority = pris.includes(r.priority) ? r.priority : 'Low';\nconst deadline = /^\\d{4}-\\d{2}-\\d{2}$/.test(r.deadline || '') ? r.deadline : '';\nconst action_item = r.action_item && r.action_item !== 'None' ? r.action_item : '';\nconst gmail_link = 'https://mail.google.com/mail/u/0/#all/' + src.MessageId;\nconst dot = { High: '\\uD83D\\uDD34', Medium: '\\uD83D\\uDFE1', Low: '\\uD83D\\uDFE2' }[priority];\nconst short = s => s.length > 60 ? s.slice(0, 57) + '...' : s;\nconst event_title = (dot + ' ' + category + ' | ' + short(subject)).slice(0, 140);\nconst task_title = '\\uD83D\\uDCCC Due: ' + short(action_item || subject);\nconst classification = 'Category: ' + category + ' | Priority: ' + priority + (r.priority_reason ? ' (' + r.priority_reason + ')' : '');\nconst event_description = [classification + '\\n', summary, action_item ? '\\nAction: ' + action_item : '', deadline ? 'Deadline: ' + deadline : '', '\\nFrom: ' + from].filter(s => s !== '').join('\\n');\nreturn { json: {\n  subject, from,\n  received: new Date(src.Date).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),\n  summary, category, priority,\n  priority_reason: r.priority_reason || '',\n  deadline, action_item, gmail_link, event_title, event_description, task_title,\n  status: parsed && cats.includes(r.category) && (tldr || points.length) ? 'ok' : 'fallback - review'\n} };"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        704,
+        416
+      ],
+      "id": "abf022b2-c2c3-4f78-9f29-8004d73ef599",
+      "name": "Parse & Validate"
+    },
+    {
+      "parameters": {
+        "calendar": {
+          "__rl": true,
+          "value": "YOUR_EMAIL@example.com",
+          "mode": "list",
+          "cachedResultName": "YOUR_EMAIL@example.com"
+        },
+        "start": "={{ $now.plus({ minutes: 5 }).toISO() }}",
+        "end": "={{ $now.plus({ minutes: 10 }).toISO() }}",
+        "useDefaultReminders": false,
+        "additionalFields": {
+          "description": "={{ $json.event_description }}",
+          "showMeAs": "transparent",
+          "summary": "={{ $json.event_title }}"
+        },
+        "remindersUi": {
+          "remindersValues": [
+            {
+              "method": "popup"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        928,
+        224
+      ],
+      "id": "6db1917d-a6c8-4129-93ce-79c0356b494f",
+      "name": "Calendar - Email Summary Alert",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "4obYHOtIq6n4zZZC",
+          "name": "Google Calendar account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "Email datasheet",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Sheet1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Received": "={{ $json.received }}",
+            "Subject": "={{ $json.subject }}",
+            "Priority": "={{ $json.priority }}",
+            "Category": "={{ $json.category }}",
+            "Why this priority": "={{ $json.priority_reason }}",
+            "Deadline": "={{ $json.deadline }}",
+            "Action item": "={{ $json.action_item }}",
+            "Summary": "={{ $json.summary }}",
+            "Status": "={{ $json.status }}",
+            "From": "={{ $json.from }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Received",
+              "displayName": "Received",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "From",
+              "displayName": "From",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Subject",
+              "displayName": "Subject",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Category",
+              "displayName": "Category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Priority",
+              "displayName": "Priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Why this priority",
+              "displayName": "Why this priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Deadline",
+              "displayName": "Deadline",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Action item",
+              "displayName": "Action item",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Summary",
+              "displayName": "Summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        928,
+        416
+      ],
+      "id": "36f0fda6-47dd-4ae5-9fd1-eb5f8cc6b77b",
+      "name": "Log to Google Sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "vqnfumpVcxx2cOBz",
+          "name": "Google Sheets account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cb86fdb3-4f6b-4ef5-ad83-6e7e33c00998",
+              "leftValue": "={{ $json.deadline !== '' && $json.deadline >= $now.toISODate() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        928,
+        608
+      ],
+      "id": "9f720ccb-dbf6-440c-972a-bd08c1305fef",
+      "name": "Has an upcoming deadline?"
+    },
+    {
+      "parameters": {
+        "calendar": {
+          "__rl": true,
+          "value": "YOUR_EMAIL@example.com",
+          "mode": "list",
+          "cachedResultName": "YOUR_EMAIL@example.com"
+        },
+        "start": "={{ DateTime.fromISO($json.deadline + 'T09:00:00', { zone: 'Asia/Kolkata' }).toISO() }}",
+        "end": "={{ DateTime.fromISO($json.deadline + 'T09:30:00', { zone: 'Asia/Kolkata' }).toISO() }}",
+        "useDefaultReminders": false,
+        "additionalFields": {
+          "description": "={{ $json.summary }}\n\nFrom: {{ $json.from }}",
+          "summary": "={{ $json.task_title }}"
+        },
+        "remindersUi": {
+          "remindersValues": [
+            {
+              "method": "popup",
+              "minutes": 1440
+            },
+            {
+              "method": "popup"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        1152,
+        608
+      ],
+      "id": "64f566fc-f391-4a6c-933b-1afbf09749af",
+      "name": "Add Deadline to Calendar",
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "4obYHOtIq6n4zZZC",
+          "name": "Google Calendar account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Edit Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit Fields": {
+      "main": [
+        [
+          {
+            "node": "Groq - Analyze Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq - Analyze Email": {
+      "main": [
+        [
+          {
+            "node": "Parse & Validate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Validate": {
+      "main": [
+        [
+          {
+            "node": "Calendar - Email Summary Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log to Google Sheet",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Has an upcoming deadline?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has an upcoming deadline?": {
+      "main": [
+        [
+          {
+            "node": "Add Deadline to Calendar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "4b4ccbdd-f606-4785-9388-227663df8095",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "YOUR_N8N_INSTANCE_ID"
+  },
+  "id": "qpjSQoez20SXfnMh",
+  "tags": []
+}
+```[cite: 4]
+
+### Quick note before committing
+* In the **Groq - Analyze Email** node, your JSON uses `openai/gpt-oss-120b`[cite: 4]—make sure your `README.md` mentions `openai/gpt-oss-120b` rather than an older model name so the docs match the workflow.
+* When anyone imports this file into n8n, they will select their own Google Calendar, Google Sheet, and credentials—which is exactly what you want for a public repo.
+
+<ElicitationsGroup message="What would you like to do next for your repository?">
+  <Elicitation label="Generate clean README" query="Can you write a clean README.md matching this exact v6 workflow and screenshot layout?"/>
+  <Elicitation label="Check privacy details" query="Did any other personal details remain in the v6 workflow JSON that I should double-check?"/>
+</ElicitationsGroup>
